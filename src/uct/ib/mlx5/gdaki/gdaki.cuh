@@ -238,6 +238,13 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
     doca_gpu_dev_verbs_store_wqe_seg(dseg_ptr, (uint64_t*)&(dseg));
 }
 
+UCS_F_DEVICE bool
+uct_rc_mlx5_gda_sq_boundary(const uct_rc_gdaki_dev_ep_t *ep,
+                           uint64_t wqe_base, uint64_t wqe_next)
+{
+    return (wqe_base ^ wqe_next) & uct_rc_mlx5_load_const(&ep->sq_wqe_num);
+}
+
 UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
                                      uint64_t wqe_base, unsigned count,
                                      uint64_t flags)
@@ -247,7 +254,7 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
             qp->sq_ready_index);
     const uint64_t wqe_next = wqe_base + count;
     const bool skip_db      = !(flags & UCT_DEVICE_FLAG_NODELAY) &&
-                              !((wqe_base ^ wqe_next) & 128);
+                         !uct_rc_mlx5_gda_sq_boundary(ep, wqe_base, wqe_next);
 
     if (skip_db) {
         doca_gpu_dev_verbs_fence_release<uct_rc_gdaki_sync_scope>();
@@ -299,7 +306,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
 
     if (lane_id == 0) {
         uint16_t wqe_idx = (uint16_t)wqe_base;
-        if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx)) {
+        /* Return the final credit before the next deferred batch fills the SQ. */
+        if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx) ||
+            uct_rc_mlx5_gda_sq_boundary(ep, wqe_base, wqe_base + 1)) {
             cflag = DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE;
             if (comp != nullptr) {
                 comp->wqe_idx = wqe_base;
