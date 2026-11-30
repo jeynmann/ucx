@@ -15,6 +15,7 @@
 #include "common.cuh"
 #include <cooperative_groups.h>
 #include <cuda/atomic>
+#include "gdaki_counters.cuh"
 
 #define UCT_RC_GDA_RESV_WQE_NO_RESOURCE -1ULL
 #define UCT_RC_GDA_WQE_ERR              UCS_BIT(63)
@@ -111,7 +112,7 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_parse_cqe(uct_rc_gdaki_dev_ep_t *ep,
 }
 
 UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_refresh_rsvd_limit(
-        uct_rc_gdaki_dev_ep_t *ep, unsigned cid)
+        uct_rc_gdaki_dev_ep_t *ep, unsigned cid, uct_gda_put_trace *trace)
 {
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     uint16_t wqe_cnt;
@@ -119,7 +120,14 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_refresh_rsvd_limit(
     uint64_t limit;
     uint64_t old_limit;
 
+    const auto start = uct_gda_put_stamp(trace);
     pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, nullptr);
+    uct_gda_put_time(trace, UCT_GDA_PUT_CREDIT, start);
+#if UCT_RC_GDAKI_DEBUG_COUNTERS
+    if (uct_gda_put_trace_enabled(trace)) {
+        ++trace->credit_polls;
+    }
+#endif
     limit = pi + ep->sq_wqe_num + 1;
     old_limit = doca_gpu_dev_verbs_atomic_max<
             uint64_t, UCT_RC_GDAKI_RESOURCE_SHARING_MODE>(
@@ -128,7 +136,8 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_refresh_rsvd_limit(
 }
 
 UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
-        uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count)
+        uct_rc_gdaki_dev_ep_t *ep, unsigned cid, unsigned count,
+        uct_gda_put_trace *trace)
 {
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> rsvd_ref(
@@ -140,7 +149,7 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
     /* Refresh the cached exclusive reservation limit only when necessary. Do
      * not reserve beyond it, to avoid starving threads trying to roll back. */
     if (rsvd_ref.load(cuda::memory_order_relaxed) + count > limit) {
-        limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid);
+        limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid, trace);
         if (rsvd_ref.load(cuda::memory_order_relaxed) + count > limit) {
             return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
         }
@@ -168,7 +177,7 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
      *    freeing up resources.
      */
     while (wqe_base + count > limit) {
-        limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid);
+        limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid, trace);
         if (wqe_base + count <= limit) {
             break;
         }
@@ -186,10 +195,11 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
 template<ucs_device_level_t level>
 UCS_F_DEVICE void
 uct_rc_mlx5_gda_reserv_wqe(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
-                           unsigned count, unsigned lane_id, uint64_t &wqe_base)
+                           unsigned count, unsigned lane_id, uint64_t &wqe_base,
+                          uct_gda_put_trace *trace)
 {
     if (lane_id == 0) {
-        wqe_base = uct_rc_mlx5_gda_reserv_wqe_thread(ep, cid, count);
+        wqe_base = uct_rc_mlx5_gda_reserv_wqe_thread(ep, cid, count, trace);
     }
 
     if (level == UCS_DEVICE_LEVEL_WARP) {
@@ -247,7 +257,8 @@ uct_rc_mlx5_gda_sq_boundary(const uct_rc_gdaki_dev_ep_t *ep,
 
 UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
                                      uint64_t wqe_base, unsigned count,
-                                     uint64_t flags)
+                                     uint64_t flags,
+                                     uct_gda_put_trace *trace = nullptr)
 {
     auto qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> ref(
@@ -259,36 +270,62 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
                               !uct_rc_mlx5_gda_sq_boundary(ep, wqe_base,
                                                            wqe_next);
 
+    auto start = uct_gda_put_stamp(trace);
     if (!cta_sharing && skip_db) {
         doca_gpu_dev_verbs_fence_release<uct_rc_gdaki_sync_scope>();
+        uct_gda_put_time(trace, UCT_GDA_PUT_READY_FENCE, start);
+        start = uct_gda_put_stamp(trace);
         const uint64_t wqe_base_orig = wqe_base;
         while (!ref.compare_exchange_strong(wqe_base, wqe_next,
                                             cuda::memory_order_relaxed)) {
             wqe_base = wqe_base_orig;
         }
+        uct_gda_put_time(trace, UCT_GDA_PUT_READY, start);
     } else {
         /* Only the producer holding this ticket can advance the ready index. */
         while (ref.load(cta_sharing ? cuda::memory_order_acquire :
                                       cuda::memory_order_relaxed) != wqe_base) {
         }
 
+        uct_gda_put_time(trace, UCT_GDA_PUT_READY, start);
         if (!skip_db) {
+            start = uct_gda_put_stamp(trace);
             uint32_t qpn_ds = uct_rc_mlx5_load_const(&qp->qpn_ds);
             auto *db_ptr = (uint64_t*)uct_rc_mlx5_load_const(
                     (uintptr_t*)&qp->sq_db);
             auto dbrec_ptr = &qp->qp_dbrec[MLX5_SND_DBR];
 
-            doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
-            doca_gpu_dev_common_update_dbr(dbrec_ptr, wqe_next);
-            doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
+#if UCT_RC_GDAKI_DEBUG_COUNTERS
+            if (uct_gda_put_trace_enabled(trace)) {
+                trace->rang = true;
+                const uint64_t db_val =
+                        doca_gpu_dev_common_prepare_db(qpn_ds, wqe_next);
+                uct_gda_put_time(trace, UCT_GDA_PUT_DB_PREP, start);
+
+                uct_gda_put_ring(trace, db_ptr, db_val, UCT_GDA_PUT_FENCE1);
+                start = uct_gda_put_stamp(trace);
+                doca_gpu_dev_common_update_dbr(dbrec_ptr, wqe_next);
+                uct_gda_put_time(trace, UCT_GDA_PUT_DBR, start);
+                uct_gda_put_ring(trace, db_ptr, db_val, UCT_GDA_PUT_FENCE2);
+            } else
+#endif
+            {
+                doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
+                doca_gpu_dev_common_update_dbr(dbrec_ptr, wqe_next);
+                doca_gpu_dev_common_ring_db(db_ptr, qpn_ds, wqe_next);
+            }
         }
 
+        start = uct_gda_put_stamp(trace);
         ref.store(wqe_next, cta_sharing ? cuda::memory_order_release :
                                          cuda::memory_order_relaxed);
+        uct_gda_put_time(trace, UCT_GDA_PUT_PUBLISH, start);
     }
 
     if (!cta_sharing || !skip_db) {
+        start = uct_gda_put_stamp(trace);
         doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA>();
+        uct_gda_put_time(trace, UCT_GDA_PUT_READY_FENCE, start);
     }
 }
 
@@ -304,7 +341,7 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
         const void *address, uint32_t lkey, uint64_t remote_address,
         uint32_t rkey, size_t length, unsigned cid, uint64_t flags,
         uct_device_completion_t *tl_comp, uint32_t opcode, bool is_atomic,
-        uint64_t add)
+        uint64_t add, uct_gda_put_trace *trace = nullptr)
 {
     uct_rc_gda_completion_t *comp = &tl_comp->rc_gda;
     unsigned cflag                = 0;
@@ -313,12 +350,15 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
     unsigned num_lanes;
 
     uct_dev_exec_init<level>(lane_id, num_lanes);
-    uct_rc_mlx5_gda_reserv_wqe<level>(ep, cid, 1, lane_id, wqe_base);
+    auto start = uct_gda_put_stamp(trace);
+    uct_rc_mlx5_gda_reserv_wqe<level>(ep, cid, 1, lane_id, wqe_base, trace);
+    uct_gda_put_time(trace, UCT_GDA_PUT_RESERVE, start);
     if (wqe_base == UCT_RC_GDA_RESV_WQE_NO_RESOURCE) {
         return UCS_ERR_NO_RESOURCE;
     }
 
     if (lane_id == 0) {
+        start = uct_gda_put_stamp(trace);
         uint16_t wqe_idx = (uint16_t)wqe_base;
         /* Return the final credit before the next deferred batch fills the SQ. */
         if ((comp != nullptr) || uct_rc_mlx5_gda_fc(ep, wqe_idx) ||
@@ -335,12 +375,13 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
                 opcode, cflag, remote_address, rkey,
                 reinterpret_cast<uint64_t>(address), lkey, length, is_atomic,
                 add, cid);
+        uct_gda_put_time(trace, UCT_GDA_PUT_WQE, start);
     }
 
     uct_dev_sync<level>();
 
     if (lane_id == 0) {
-        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1, flags);
+        uct_rc_mlx5_gda_db(ep, cid, wqe_base, 1, flags, trace);
     }
 
     uct_dev_sync<level>();
@@ -354,7 +395,9 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put(
         uint64_t remote_address, size_t length, unsigned channel_id,
         uint64_t flags, uct_device_completion_t *comp)
 {
-    auto ep       = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
+    auto trace        = uct_gda_put_trace_start(level == UCS_DEVICE_LEVEL_THREAD);
+    const auto start  = uct_gda_put_stamp(&trace);
+    auto ep           = reinterpret_cast<uct_rc_gdaki_dev_ep_t*>(tl_ep);
     auto mem_elem = reinterpret_cast<const uct_ib_md_device_mem_element_t*>(
             tl_mem_elem);
     auto local_mem_elem =
@@ -362,11 +405,20 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put(
                     src_uct_elem);
     auto cid = channel_id & ep->channel_mask;
 
-    return uct_rc_mlx5_gda_ep_single<level>(ep, tl_mem_elem, address,
-                                            local_mem_elem->lkey,
-                                            remote_address, mem_elem->rkey,
-                                            length, cid, flags, comp,
-                                            MLX5_OPCODE_RDMA_WRITE, false, 0);
+    const uint32_t lkey = local_mem_elem->lkey;
+    const uint32_t rkey = mem_elem->rkey;
+    uct_gda_put_time(&trace, UCT_GDA_PUT_LOOKUP, start);
+
+    const auto status = uct_rc_mlx5_gda_ep_single<level>(
+            ep, tl_mem_elem, address, lkey, remote_address, rkey, length, cid,
+            flags, comp, MLX5_OPCODE_RDMA_WRITE, false, 0, &trace);
+    uct_gda_put_time(&trace, UCT_GDA_PUT_TOTAL, start);
+    if (uct_gda_put_trace_enabled(&trace)) {
+        uct_gda_put_record(&trace, flags & UCT_DEVICE_FLAG_NODELAY,
+                           status == UCS_ERR_NO_RESOURCE,
+                           uct_rc_mlx5_gda_get_qp(ep, cid)->sq_num);
+    }
+    return status;
 }
 
 template<ucs_device_level_t level>

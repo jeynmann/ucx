@@ -25,6 +25,7 @@ libuct_ib_mlx5_gda_la_SOURCES = \
 
 nobase_dist_libuct_ib_mlx5_gda_la_HEADERS = \
 	gdaki.cuh \
+	gdaki_counters.cuh \
 	gdaki_dev.h \
 	common.cuh \
 	d2p.cuh \
