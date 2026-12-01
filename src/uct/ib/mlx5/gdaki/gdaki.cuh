@@ -273,8 +273,7 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_db(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
     auto start = uct_gda_put_stamp(trace);
     if (!cta_sharing && skip_db) {
         doca_gpu_dev_verbs_fence_release<uct_rc_gdaki_sync_scope>();
-        uct_gda_put_time(trace, UCT_GDA_PUT_READY_FENCE, start);
-        start = uct_gda_put_stamp(trace);
+        start = uct_gda_put_time(trace, UCT_GDA_PUT_READY_FENCE, start);
         const uint64_t wqe_base_orig = wqe_base;
         while (!ref.compare_exchange_strong(wqe_base, wqe_next,
                                             cuda::memory_order_relaxed)) {
@@ -416,7 +415,11 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put(
     if (uct_gda_put_trace_enabled(&trace)) {
         uct_gda_put_record(&trace, flags & UCT_DEVICE_FLAG_NODELAY,
                            status == UCS_ERR_NO_RESOURCE,
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+                           0);
+#else
                            uct_rc_mlx5_gda_get_qp(ep, cid)->sq_num);
+#endif
     }
     return status;
 }

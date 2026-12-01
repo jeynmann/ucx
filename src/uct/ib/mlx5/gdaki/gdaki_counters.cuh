@@ -43,6 +43,9 @@ struct uct_gda_put_trace {
     bool enabled;
     bool rang = false;
     unsigned credit_polls = 0;
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+    unsigned hits = 0;
+#endif
     unsigned long long ns[UCT_GDA_PUT_STAGE_LAST] = {};
 #endif
 };
@@ -51,8 +54,12 @@ UCS_F_DEVICE uct_gda_put_trace
 uct_gda_put_trace_start(bool is_thread_put)
 {
 #if UCT_RC_GDAKI_DEBUG_COUNTERS
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+    return {is_thread_put};
+#else
     return {is_thread_put && (blockIdx.x == UCT_RC_GDAKI_DEBUG_BLOCK) &&
             (threadIdx.x == 32 * UCT_RC_GDAKI_DEBUG_WARP)};
+#endif
 #else
     return {};
 #endif
@@ -78,15 +85,21 @@ uct_gda_put_stamp(const uct_gda_put_trace *trace)
     return 0;
 }
 
-UCS_F_DEVICE void uct_gda_put_time(uct_gda_put_trace *trace,
+UCS_F_DEVICE unsigned long long uct_gda_put_time(uct_gda_put_trace *trace,
                                   uct_gda_put_stage stage,
                                   unsigned long long start)
 {
 #if UCT_RC_GDAKI_DEBUG_COUNTERS
     if (uct_gda_put_trace_enabled(trace)) {
-        trace->ns[stage] += uct_gda_put_stamp(trace) - start;
+        const auto end = uct_gda_put_stamp(trace);
+        trace->ns[stage] += end - start;
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+        trace->hits |= 1u << stage;
+#endif
+        return end;
     }
 #endif
+    return 0;
 }
 
 #if UCT_RC_GDAKI_DEBUG_COUNTERS
@@ -95,8 +108,7 @@ UCS_F_DEVICE void uct_gda_put_ring(uct_gda_put_trace *trace, uint64_t *db,
 {
     auto start = uct_gda_put_stamp(trace);
     doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
-    uct_gda_put_time(trace, fence, start);
-    start = uct_gda_put_stamp(trace);
+    start = uct_gda_put_time(trace, fence, start);
 #ifdef DOCA_GPUNETIO_VERBS_HAS_STORE_RELAXED_MMIO
     doca_gpu_dev_verbs_store_relaxed_mmio(db, val);
 #else
@@ -107,7 +119,7 @@ UCS_F_DEVICE void uct_gda_put_ring(uct_gda_put_trace *trace, uint64_t *db,
 }
 #endif
 
-#if UCT_RC_GDAKI_DEBUG_COUNTERS
+#if UCT_RC_GDAKI_DEBUG_COUNTERS && !defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
 struct uct_gda_put_totals {
     unsigned lock;
     unsigned long long attempts;
@@ -128,6 +140,9 @@ UCS_F_DEVICE void uct_gda_put_record(uct_gda_put_trace *trace, bool requested_db
         return;
     }
 
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+    deep_ep_putbench_record(*trace, requested_db, no_resource);
+#else
     enum { DEFERRED, EXPLICIT, BOUNDARY, RETRY };
     const unsigned kind = no_resource ? RETRY :
                           requested_db ? EXPLICIT :
@@ -174,6 +189,7 @@ UCS_F_DEVICE void uct_gda_put_record(uct_gda_put_trace *trace, bool requested_db
                ns[UCT_GDA_PUT_MMIO], ns[UCT_GDA_PUT_DBR],
                ns[UCT_GDA_PUT_READY_FENCE]);
     }
+#endif
 #endif
 }
 
