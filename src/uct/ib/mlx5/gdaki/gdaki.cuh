@@ -245,9 +245,8 @@ UCS_F_DEVICE unsigned long long uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
 
     cseg.opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
             ((uint32_t)wqe_idx << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) | opcode);
-    /* The pre-encoded QPN leaves the highest byte free for the segment count. */
-    cseg.qpn_ds           = uct_rc_mlx5_load_const(&qp->qpn_ds) |
-                            ((3u + is_atomic) << 24);
+    /* The QPN is immutable after setup and leaves the highest byte free. */
+    cseg.qpn_ds           = __ldg(&qp->qpn_ds) | ((3u + is_atomic) << 24);
     cseg.fm_ce_se         = ctrl_flags;
 
     rseg.raddr = doca_gpu_dev_verbs_bswap64(raddr);
