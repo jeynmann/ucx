@@ -229,6 +229,11 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
     uct_device_ep_t *device_ep;
     ucs_status_t status;
 
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+    if (level == UCS_DEVICE_LEVEL_THREAD) {
+        deep_ep_putbench_ucp_mark(false);
+    }
+#endif
     UCP_DEVICE_GET_LANE(dst_mem_list_h, channel_id, lane, uct_channel_id);
 
     status = ucp_device_prepare_send(src_mem_list_h, src_mem_list_index,
@@ -239,6 +244,11 @@ ucp_device_put(const ucp_device_local_mem_list_h src_mem_list_h,
         return status;
     }
 
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+    if (level == UCS_DEVICE_LEVEL_THREAD) {
+        deep_ep_putbench_ucp_mark(true);
+    }
+#endif
     return UCP_DEVICE_SEND_BLOCKING(level, uct_device_ep_put, device_ep, req,
                                     src_uct_elem, uct_elem,
                                     UCS_PTR_BYTE_OFFSET(address, src_offset),

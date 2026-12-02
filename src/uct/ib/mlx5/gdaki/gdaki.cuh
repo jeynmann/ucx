@@ -120,6 +120,7 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_refresh_rsvd_limit(
     uint64_t limit;
     uint64_t old_limit;
 
+    const auto credit_start = uct_gda_put_detail_stamp(trace);
     const auto start = uct_gda_put_stamp(trace);
     pi = uct_rc_mlx5_gda_parse_cqe(ep, cid, &wqe_cnt, nullptr);
     uct_gda_put_time(trace, UCT_GDA_PUT_CREDIT, start);
@@ -132,6 +133,7 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_refresh_rsvd_limit(
     old_limit = doca_gpu_dev_verbs_atomic_max<
             uint64_t, UCT_RC_GDAKI_RESOURCE_SHARING_MODE>(
             &qp->sq_rsvd_limit, limit);
+    uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_CREDIT_CHECK, credit_start);
     return (old_limit > limit) ? old_limit : limit;
 }
 
@@ -144,18 +146,23 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
             qp->sq_rsvd_index);
     cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> limit_ref(
             qp->sq_rsvd_limit);
+    auto start = uct_gda_put_detail_stamp(trace);
     uint64_t limit = limit_ref.load(cuda::memory_order_relaxed);
 
     /* Refresh the cached exclusive reservation limit only when necessary. Do
      * not reserve beyond it, to avoid starving threads trying to roll back. */
-    if (rsvd_ref.load(cuda::memory_order_relaxed) + count > limit) {
+    const bool needs_credit = rsvd_ref.load(cuda::memory_order_relaxed) + count > limit;
+    uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_PRECHECK, start);
+    if (needs_credit) {
         limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid, trace);
         if (rsvd_ref.load(cuda::memory_order_relaxed) + count > limit) {
             return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
         }
     }
 
+    start = uct_gda_put_detail_stamp(trace);
     uint64_t wqe_base = rsvd_ref.fetch_add(count, cuda::memory_order_relaxed);
+    uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_TICKET, start);
 
     /*
      *  Attempt to reserve 'count' WQEs by atomically incrementing the reserved
@@ -183,8 +190,11 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
         }
 
         uint64_t wqe_next = wqe_base + count;
-        if (rsvd_ref.compare_exchange_strong(wqe_next, wqe_base,
-                                             cuda::memory_order_relaxed)) {
+        start = uct_gda_put_detail_stamp(trace);
+        const bool rolled_back = rsvd_ref.compare_exchange_strong(
+                wqe_next, wqe_base, cuda::memory_order_relaxed);
+        uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_ROLLBACK, start);
+        if (rolled_back) {
             return UCT_RC_GDA_RESV_WQE_NO_RESOURCE;
         }
     }
@@ -411,12 +421,18 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_put(
     const auto status = uct_rc_mlx5_gda_ep_single<level>(
             ep, tl_mem_elem, address, lkey, remote_address, rkey, length, cid,
             flags, comp, MLX5_OPCODE_RDMA_WRITE, false, 0, &trace);
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+    trace.transport_begin = start;
+    trace.transport_end = uct_gda_put_time(&trace, UCT_GDA_PUT_TOTAL, start);
+#else
     uct_gda_put_time(&trace, UCT_GDA_PUT_TOTAL, start);
+#endif
     if (uct_gda_put_trace_enabled(&trace)) {
         uct_gda_put_record(&trace, flags & UCT_DEVICE_FLAG_NODELAY,
                            status == UCS_ERR_NO_RESOURCE,
 #if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
                            0);
+        deep_ep_putbench_collect_done(uct_gda_put_stamp(&trace));
 #else
                            uct_rc_mlx5_gda_get_qp(ep, cid)->sq_num);
 #endif
