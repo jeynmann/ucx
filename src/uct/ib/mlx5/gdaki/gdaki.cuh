@@ -147,11 +147,16 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
     cuda::atomic_ref<uint64_t, uct_rc_gdaki_thread_scope> limit_ref(
             qp->sq_rsvd_limit);
     auto start = uct_gda_put_detail_stamp(trace);
-    uint64_t limit = limit_ref.load(cuda::memory_order_relaxed);
-
-    /* Refresh the cached exclusive reservation limit only when necessary. Do
-     * not reserve beyond it, to avoid starving threads trying to roll back. */
-    const bool needs_credit = rsvd_ref.load(cuda::memory_order_relaxed) + count > limit;
+    const uint64_t next = rsvd_ref.load(cuda::memory_order_relaxed) + count;
+    const uint64_t initial_limit = uct_rc_mlx5_load_const(&ep->sq_wqe_num);
+    const bool uses_initial_limit = next <= initial_limit;
+    /* The cached limit starts at the SQ depth and is raised with atomic max. */
+    uint64_t limit = initial_limit;
+    bool needs_credit = false;
+    if (!uses_initial_limit) {
+        limit = limit_ref.load(cuda::memory_order_relaxed);
+        needs_credit = next > limit;
+    }
     uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_PRECHECK, start);
     if (needs_credit) {
         limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid, trace);
@@ -165,6 +170,11 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
     start = uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_TICKET, start);
     const uint64_t wqe_end = wqe_base + count;
     bool exceeds_limit = wqe_end > limit;
+    /* A concurrent producer may have advanced past the initial credits. */
+    if (exceeds_limit && uses_initial_limit) {
+        limit = limit_ref.load(cuda::memory_order_relaxed);
+        exceeds_limit = wqe_end > limit;
+    }
 #if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
     asm volatile("" :: "r"(static_cast<unsigned>(exceeds_limit)) : "memory");
 #endif
