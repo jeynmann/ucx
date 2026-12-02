@@ -162,7 +162,13 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
 
     start = uct_gda_put_detail_stamp(trace);
     uint64_t wqe_base = rsvd_ref.fetch_add(count, cuda::memory_order_relaxed);
-    uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_TICKET, start);
+    start = uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_TICKET, start);
+    const uint64_t wqe_end = wqe_base + count;
+    bool exceeds_limit = wqe_end > limit;
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+    asm volatile("" :: "r"(static_cast<unsigned>(exceeds_limit)) : "memory");
+#endif
+    uct_gda_put_detail_time(trace, UCT_GDA_PUT_RESERVE_POSTCHECK, start);
 
     /*
      *  Attempt to reserve 'count' WQEs by atomically incrementing the reserved
@@ -183,13 +189,14 @@ UCS_F_DEVICE uint64_t uct_rc_mlx5_gda_reserv_wqe_thread(
      *    the reservation can now be satisfied, possibly due to other operations
      *    freeing up resources.
      */
-    while (wqe_base + count > limit) {
+    while (exceeds_limit) {
         limit = uct_rc_mlx5_gda_refresh_rsvd_limit(ep, cid, trace);
-        if (wqe_base + count <= limit) {
+        exceeds_limit = wqe_end > limit;
+        if (!exceeds_limit) {
             break;
         }
 
-        uint64_t wqe_next = wqe_base + count;
+        uint64_t wqe_next = wqe_end;
         start = uct_gda_put_detail_stamp(trace);
         const bool rolled_back = rsvd_ref.compare_exchange_strong(
                 wqe_next, wqe_base, cuda::memory_order_relaxed);
