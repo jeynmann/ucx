@@ -238,7 +238,6 @@ UCS_F_DEVICE unsigned long long uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
     uint64_t *cseg_ptr  = (uint64_t*)wqe_ptr;
     uint64_t *rseg_ptr  = (uint64_t*)wqe_ptr + 2;
     uint64_t *atseg_ptr = (uint64_t*)wqe_ptr + 4;
-    int ds              = 3 + is_atomic;
     struct doca_gpu_dev_verbs_wqe_ctrl_seg cseg;
     struct mlx5_wqe_raddr_seg rseg;
     struct mlx5_wqe_data_seg dseg;
@@ -246,7 +245,9 @@ UCS_F_DEVICE unsigned long long uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
 
     cseg.opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
             ((uint32_t)wqe_idx << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) | opcode);
-    cseg.qpn_ds           = doca_gpu_dev_verbs_bswap32((qp->sq_num << 8) | ds);
+    /* The pre-encoded QPN leaves the highest byte free for the segment count. */
+    cseg.qpn_ds           = uct_rc_mlx5_load_const(&qp->qpn_ds) |
+                            ((3u + is_atomic) << 24);
     cseg.fm_ce_se         = ctrl_flags;
 
     rseg.raddr = doca_gpu_dev_verbs_bswap64(raddr);
