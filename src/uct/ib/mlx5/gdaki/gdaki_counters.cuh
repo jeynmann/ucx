@@ -39,6 +39,10 @@ enum uct_gda_put_stage {
     UCT_GDA_PUT_RESERVE_TICKET,
     UCT_GDA_PUT_RESERVE_CREDIT_CHECK,
     UCT_GDA_PUT_RESERVE_ROLLBACK,
+    UCT_GDA_PUT_WQE_CONTROL,
+    UCT_GDA_PUT_WQE_SLOT,
+    UCT_GDA_PUT_WQE_ENCODE,
+    UCT_GDA_PUT_WQE_STORE,
     UCT_GDA_PUT_STAGE_LAST
 };
 
@@ -115,10 +119,22 @@ UCS_F_DEVICE unsigned long long uct_gda_put_detail_stamp(uct_gda_put_trace *trac
 #endif
 }
 
-UCS_F_DEVICE void uct_gda_put_detail_time(
+UCS_F_DEVICE unsigned long long uct_gda_put_detail_time(
     uct_gda_put_trace *trace, uct_gda_put_stage stage, unsigned long long start) {
 #if defined(DEEP_EP_PUTBENCH_COUNTER_SINK) && UCT_RC_GDAKI_DEBUG_COUNTERS
-    uct_gda_put_time(trace, stage, start);
+    return uct_gda_put_time(trace, stage, start);
+#else
+    return 0;
+#endif
+}
+
+UCS_F_DEVICE void uct_gda_put_detail_span(
+    uct_gda_put_trace *trace, uct_gda_put_stage stage, unsigned long long start, unsigned long long end) {
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK) && UCT_RC_GDAKI_DEBUG_COUNTERS
+    if (uct_gda_put_trace_enabled(trace)) {
+        trace->ns[stage] += end - start;
+        trace->hits |= 1u << stage;
+    }
 #endif
 }
 

@@ -219,11 +219,12 @@ uct_rc_mlx5_gda_reserv_wqe(uct_rc_gdaki_dev_ep_t *ep, unsigned cid,
     }
 }
 
-UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
+UCS_F_DEVICE unsigned long long uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
         uct_rc_gdaki_dev_ep_t *ep, void *wqe_ptr, uint16_t wqe_idx,
         uint32_t opcode, unsigned ctrl_flags, uint64_t raddr, uint32_t rkey,
         uint64_t laddr, uint32_t lkey, uint32_t bytes, bool is_atomic,
-        uint64_t add, unsigned cid)
+        uint64_t add, unsigned cid, uct_gda_put_trace *trace,
+        unsigned long long start)
 {
     uct_rc_gdaki_dev_qp_t *qp = uct_rc_mlx5_gda_get_qp(ep, cid);
     uint64_t *dseg_ptr  = (uint64_t*)wqe_ptr + 4 + 2 * is_atomic;
@@ -250,12 +251,22 @@ UCS_F_DEVICE void uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
 
     if (is_atomic) {
         atseg.swap_add = doca_gpu_dev_verbs_bswap64(add);
+    }
+
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+    asm volatile("" :: "r"(cseg.opmod_idx_opcode), "r"(cseg.qpn_ds),
+                 "l"(rseg.raddr), "l"(dseg.addr), "r"(dseg.byte_count) : "memory");
+#endif
+    start = uct_gda_put_detail_time(trace, UCT_GDA_PUT_WQE_ENCODE, start);
+
+    if (is_atomic) {
         doca_gpu_dev_verbs_store_wqe_seg(atseg_ptr, (uint64_t*)&(atseg));
     }
 
     doca_gpu_dev_verbs_store_wqe_seg(cseg_ptr, (uint64_t*)&(cseg));
     doca_gpu_dev_verbs_store_wqe_seg(rseg_ptr, (uint64_t*)&(rseg));
     doca_gpu_dev_verbs_store_wqe_seg(dseg_ptr, (uint64_t*)&(dseg));
+    return uct_gda_put_detail_time(trace, UCT_GDA_PUT_WQE_STORE, start);
 }
 
 UCS_F_DEVICE bool
@@ -379,12 +390,24 @@ UCS_F_DEVICE ucs_status_t uct_rc_mlx5_gda_ep_single(
             }
         }
 
-        uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
-                ep, uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx), wqe_idx,
-                opcode, cflag, remote_address, rkey,
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+        asm volatile("" :: "r"(cflag) : "memory");
+#endif
+        auto phase = uct_gda_put_detail_time(trace, UCT_GDA_PUT_WQE_CONTROL, start);
+        auto *wqe = uct_rc_mlx5_gda_get_wqe_ptr(ep, cid, wqe_idx);
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+        asm volatile("" :: "l"(reinterpret_cast<uintptr_t>(wqe)) : "memory");
+#endif
+        phase = uct_gda_put_detail_time(trace, UCT_GDA_PUT_WQE_SLOT, phase);
+        const auto end = uct_rc_mlx5_gda_wqe_prepare_put_or_atomic(
+                ep, wqe, wqe_idx, opcode, cflag, remote_address, rkey,
                 reinterpret_cast<uint64_t>(address), lkey, length, is_atomic,
-                add, cid);
+                add, cid, trace, phase);
+#if defined(DEEP_EP_PUTBENCH_COUNTER_SINK)
+        uct_gda_put_detail_span(trace, UCT_GDA_PUT_WQE, start, end);
+#else
         uct_gda_put_time(trace, UCT_GDA_PUT_WQE, start);
+#endif
     }
 
     uct_dev_sync<level>();
